@@ -55,11 +55,3 @@ See more detail about supported features [here](docs/features.md).
 ## Frequently Asked Questions
 
 The FAQ document is located [here](/docs/faq.md).
-
-## Special Thanks
-
-- All of my friends, for putting up with me sending them random messages to test things
-- [SQLiteFlow](https://www.sqliteflow.com), the SQL viewer I used to explore and reverse engineer the iMessage database
-- [Xplist](https://github.com/ic005k/Xplist), an invaluable tool for reverse engineering the `payload_data` plist format
-- [Compart](https://www.compart.com/en/unicode/), an amazing resource for looking up esoteric unicode details
-- [GNU Project](https://github.com/gnustep/libobjc) and [Archive.org](https://archive.org/details/darwin_0.1), for hosting source code referenced to reverse engineer the `typedstream` format
