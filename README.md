@@ -1,6 +1,8 @@
-# imessage-exporter
+I wanted to get all my imessages with the metadata like timestamps and contact info but didnt wanna pay for a program so i asked chat to make this for me, it works if you just back up your phone with apple devices software through windows then you just ask ur chat to use this and save all your messages from your back up! works like a charm. 
 
-This crate provides both a library to interact with iMessage data as well as a binary that can perform some useful read-only operations using that data. The aim of this project is to provide the most comprehensive and accurate representation of iMessage data available.
+
+
+it said this- 
 
 This free and open-source software can:
 
