@@ -1,0 +1,3 @@
+# Preserve upstream fixture/template bytes on Windows checkouts.
+* text=auto eol=lf
+*.cmd text eol=crlf

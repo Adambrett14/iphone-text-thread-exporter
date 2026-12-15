@@ -1,0 +1,1499 @@
+/*!
+ CLI option parsing and validation.
+*/
+
+use std::{
+    env::home_dir,
+    path::{Component, Path, PathBuf},
+};
+
+use clap::{Arg, ArgAction, ArgMatches, Command, crate_version};
+
+use imessage_database::{
+    tables::{
+        attachment::DEFAULT_MESSAGES_ROOT,
+        table::{DEFAULT_PATH_IOS, DEFAULT_PATH_MACOS},
+    },
+    util::{
+        dirs::{default_db_path, expand_home},
+        platform::Platform,
+        query_context::QueryContext,
+    },
+};
+
+use crate::app::{
+    compatibility::attachment_manager::{AttachmentManager, AttachmentManagerMode},
+    error::RuntimeError,
+    export_type::ExportType,
+    zone::Zone,
+};
+
+// MARK: Constants
+/// Default export directory name.
+pub const DEFAULT_OUTPUT_DIR: &str = "imessage_export";
+
+// CLI Arg Names
+pub const OPTION_DB_PATH: &str = "db-path";
+pub const OPTION_ATTACHMENT_ROOT: &str = "attachment-root";
+pub const OPTION_ATTACHMENT_MANAGER: &str = "copy-method";
+pub const OPTION_DIAGNOSTIC: &str = "diagnostics";
+pub const OPTION_EXPORT_TYPE: &str = "format";
+pub const OPTION_EXPORT_PATH: &str = "export-path";
+pub const OPTION_START_DATE: &str = "start-date";
+pub const OPTION_END_DATE: &str = "end-date";
+pub const OPTION_DISABLE_LAZY_LOADING: &str = "no-lazy";
+pub const OPTION_CUSTOM_NAME: &str = "custom-name";
+pub const OPTION_PLATFORM: &str = "platform";
+pub const OPTION_BYPASS_FREE_SPACE_CHECK: &str = "ignore-disk-warning";
+pub const OPTION_USE_CALLER_ID: &str = "use-caller-id";
+pub const OPTION_CONVERSATION_FILTER: &str = "conversation-filter";
+pub const OPTION_CLEARTEXT_PASSWORD: &str = "cleartext-password";
+pub const OPTION_CUSTOM_CONTACTS_DB_PATH: &str = "contacts-path";
+pub const OPTION_NO_PROGRESS: &str = "no-progress";
+pub const OPTION_USE_MESSAGE_TIMES: &str = "use-message-times";
+pub const OPTION_THREAD_NAMES: &str = "thread-names";
+
+// Other CLI Text
+pub const SUPPORTED_FILE_TYPES: &str = "txt, html";
+pub const SUPPORTED_PLATFORMS: &str = "macOS, iOS";
+pub const SUPPORTED_ATTACHMENT_MANAGER_MODES: &str = "clone, basic, full, disabled";
+pub const ABOUT: &str = concat!(
+    "The `imessage-exporter` binary exports iMessage data to\n",
+    "`txt` or `html` formats. It can also run diagnostics\n",
+    "to find problems with the iMessage database."
+);
+
+// MARK: Options
+#[derive(PartialEq, Eq)]
+pub struct Options {
+    /// Database file or iOS backup root.
+    pub db_path: PathBuf,
+    /// Custom root for attachment lookup.
+    pub attachment_root: Option<String>,
+    /// Attachment copy/conversion manager.
+    pub attachment_manager: AttachmentManager,
+    /// Whether to emit diagnostic information to stdout.
+    pub diagnostic: bool,
+    /// Selected export format.
+    pub export_type: Option<ExportType>,
+    /// Directory where exported data is written.
+    pub export_path: PathBuf,
+    /// SQL query filters.
+    pub query_context: QueryContext,
+    /// Timezone for rendering timestamps and setting date-filter bounds.
+    pub timezone: Zone,
+    /// Whether to omit `loading="lazy"` in HTML exports.
+    pub no_lazy: bool,
+    /// Custom name for the database owner in output.
+    pub custom_name: Option<String>,
+    /// Whether to use the database owner's caller ID instead of `Me`.
+    pub use_caller_id: bool,
+    /// Database source platform.
+    pub platform: Platform,
+    /// Whether to disable the free disk space check.
+    pub ignore_disk_space: bool,
+    /// Participant-name filter for conversations.
+    pub conversation_filter: Option<String>,
+    /// Password for encrypted backups.
+    pub cleartext_password: Option<String>,
+    /// Custom contacts database path.
+    pub contacts_path: Option<PathBuf>,
+    /// Whether to show the export progress bar when the terminal supports it.
+    pub show_progress: bool,
+    /// Whether to stamp transcript and attachment files with message dates.
+    pub use_message_times: bool,
+    /// Name TXT transcripts using actual addresses and preserve source threads.
+    pub thread_names: bool,
+}
+
+// Redact the cleartext backup password from debug output.
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("db_path", &self.db_path)
+            .field("attachment_root", &self.attachment_root)
+            .field("attachment_manager", &self.attachment_manager)
+            .field("diagnostic", &self.diagnostic)
+            .field("export_type", &self.export_type)
+            .field("export_path", &self.export_path)
+            .field("query_context", &self.query_context)
+            .field("timezone", &self.timezone)
+            .field("no_lazy", &self.no_lazy)
+            .field("custom_name", &self.custom_name)
+            .field("use_caller_id", &self.use_caller_id)
+            .field("platform", &self.platform)
+            .field("ignore_disk_space", &self.ignore_disk_space)
+            .field("conversation_filter", &self.conversation_filter)
+            // Don't print the actual password if it's set
+            .field(
+                "cleartext_password",
+                &self.cleartext_password.as_ref().map(|_| "***"),
+            )
+            .field("contacts_path", &self.contacts_path)
+            .field("show_progress", &self.show_progress)
+            .field("use_message_times", &self.use_message_times)
+            .field("thread_names", &self.thread_names)
+            .finish()
+    }
+}
+
+// MARK: Validation
+impl Options {
+    pub fn from_args(args: &ArgMatches) -> Result<Self, RuntimeError> {
+        let user_path: Option<&String> = args.get_one(OPTION_DB_PATH);
+        let attachment_root: Option<&String> = args.get_one(OPTION_ATTACHMENT_ROOT);
+        let attachment_manager_type: Option<&String> = args.get_one(OPTION_ATTACHMENT_MANAGER);
+        let diagnostic = args.get_flag(OPTION_DIAGNOSTIC);
+        let export_file_type: Option<&String> = args.get_one(OPTION_EXPORT_TYPE);
+        let user_export_path: Option<&String> = args.get_one(OPTION_EXPORT_PATH);
+        let start_date: Option<&String> = args.get_one(OPTION_START_DATE);
+        let end_date: Option<&String> = args.get_one(OPTION_END_DATE);
+        let no_lazy = args.get_flag(OPTION_DISABLE_LAZY_LOADING);
+        let custom_name: Option<&String> = args.get_one(OPTION_CUSTOM_NAME);
+        let use_caller_id = args.get_flag(OPTION_USE_CALLER_ID);
+        let platform_type: Option<&String> = args.get_one(OPTION_PLATFORM);
+        let ignore_disk_space = args.get_flag(OPTION_BYPASS_FREE_SPACE_CHECK);
+        let conversation_filter: Option<&String> = args.get_one(OPTION_CONVERSATION_FILTER);
+        let cleartext_password: Option<&String> = args.get_one(OPTION_CLEARTEXT_PASSWORD);
+        let contacts_path: Option<&String> = args.get_one(OPTION_CUSTOM_CONTACTS_DB_PATH);
+        let show_progress = !args.get_flag(OPTION_NO_PROGRESS);
+        let use_message_times = args.get_flag(OPTION_USE_MESSAGE_TIMES);
+        let thread_names = args.get_flag(OPTION_THREAD_NAMES);
+
+        // Build the export type
+        let export_type: Option<ExportType> = match export_file_type {
+            Some(export_type_str) => {
+                Some(ExportType::from_cli(export_type_str).ok_or(RuntimeError::InvalidOptions(format!(
+                    "{export_type_str} is not a valid export type! Must be one of <{SUPPORTED_FILE_TYPES}>"
+                )))?)
+            }
+            None => None,
+        };
+
+        // Anything in here requires `--format`
+        if export_file_type.is_none() {
+            let format_deps = [
+                (attachment_manager_type.is_some(), OPTION_ATTACHMENT_MANAGER),
+                (user_export_path.is_some(), OPTION_EXPORT_PATH),
+                (no_lazy, OPTION_DISABLE_LAZY_LOADING),
+                (start_date.is_some(), OPTION_START_DATE),
+                (end_date.is_some(), OPTION_END_DATE),
+                (custom_name.is_some(), OPTION_CUSTOM_NAME),
+                (use_caller_id, OPTION_USE_CALLER_ID),
+                (conversation_filter.is_some(), OPTION_CONVERSATION_FILTER),
+                (!show_progress, OPTION_NO_PROGRESS),
+                (use_message_times, OPTION_USE_MESSAGE_TIMES),
+                (thread_names, OPTION_THREAD_NAMES),
+            ];
+            for (set, opt) in format_deps {
+                if set {
+                    return Err(RuntimeError::InvalidOptions(format!(
+                        "Option --{opt} is enabled, which requires --{OPTION_EXPORT_TYPE}"
+                    )));
+                }
+            }
+        }
+
+        // Absent both of these, there is no work to do: bail before any data source is opened
+        if !diagnostic && export_type.is_none() {
+            return Err(RuntimeError::InvalidOptions(format!(
+                "Neither --{OPTION_EXPORT_TYPE} nor --{OPTION_DIAGNOSTIC} was set; nothing to do! Use --help to see usage."
+            )));
+        }
+
+        // During `diagnostics`, none of these may be set
+        let diag_conflicts = [
+            (attachment_manager_type.is_some(), OPTION_ATTACHMENT_MANAGER),
+            (user_export_path.is_some(), OPTION_EXPORT_PATH),
+            (no_lazy, OPTION_DISABLE_LAZY_LOADING),
+            (export_file_type.is_some(), OPTION_EXPORT_TYPE),
+            (start_date.is_some(), OPTION_START_DATE),
+            (end_date.is_some(), OPTION_END_DATE),
+            (use_caller_id, OPTION_USE_CALLER_ID),
+            (custom_name.is_some(), OPTION_CUSTOM_NAME),
+            (conversation_filter.is_some(), OPTION_CONVERSATION_FILTER),
+            (!show_progress, OPTION_NO_PROGRESS),
+            (use_message_times, OPTION_USE_MESSAGE_TIMES),
+            (thread_names, OPTION_THREAD_NAMES),
+        ];
+        for (set, opt) in diag_conflicts {
+            if diagnostic && set {
+                return Err(RuntimeError::InvalidOptions(format!(
+                    "Diagnostics are enabled; `{opt}` is disallowed"
+                )));
+            }
+        }
+
+        // Prevent custom_name vs. use_caller_id collision
+        if thread_names && export_type != Some(ExportType::Txt) {
+            return Err(RuntimeError::InvalidOptions(
+                "--thread-names requires --format txt".into(),
+            ));
+        }
+        if thread_names && cleartext_password.is_some() {
+            return Err(RuntimeError::InvalidOptions("--thread-names requires the local interactive backup password prompt; omit --cleartext-password".into()));
+        }
+
+        if custom_name.is_some() && use_caller_id {
+            return Err(RuntimeError::InvalidOptions(format!(
+                "--{OPTION_CUSTOM_NAME} is enabled; --{OPTION_USE_CALLER_ID} is disallowed"
+            )));
+        }
+
+        // Choose the zone before setting date filters to use midnight in the
+        // same zone for filtering and rendering.
+        let timezone = Zone::Local;
+
+        // Build query context
+        let mut query_context = QueryContext::default();
+        if let Some(start) = start_date
+            && let Err(why) = query_context.set_start(start, &timezone)
+        {
+            return Err(RuntimeError::InvalidOptions(format!("{why}")));
+        }
+        if let Some(end) = end_date
+            && let Err(why) = query_context.set_end(end, &timezone)
+        {
+            return Err(RuntimeError::InvalidOptions(format!("{why}")));
+        }
+
+        // We have to allocate a PathBuf here because it can be created from data owned by this function in the default state
+        let db_path = match user_path {
+            Some(path) => PathBuf::from(path),
+            None => default_db_path().ok_or_else(|| {
+                RuntimeError::InvalidOptions(format!(
+                    "Unable to determine the home directory; specify the database location with --{OPTION_DB_PATH}"
+                ))
+            })?,
+        };
+
+        // Build the Platform
+        let platform = match platform_type {
+            Some(platform_str) => {
+                let platform =
+                    Platform::from_cli(platform_str).ok_or(RuntimeError::InvalidOptions(format!(
+                        "{platform_str} is not a valid platform! Must be one of <{SUPPORTED_PLATFORMS}>"
+                    )))?;
+                // For an explicit iOS platform, validate the backup root before reading its
+                // manifest so we can report path hints instead of a manifest read error.
+                if platform == Platform::iOS
+                    && user_path.is_some()
+                    && Platform::determine(&db_path)? == Platform::macOS
+                {
+                    return Err(RuntimeError::InvalidOptions(format!(
+                        "--{OPTION_PLATFORM} is {platform}, but `{}` is a file, not a backup directory",
+                        db_path.display()
+                    )));
+                }
+                platform
+            }
+            // Defer validation of the default macOS database path to connection setup to avoid
+            // repeating the filesystem checks and path diagnostics.
+            None if user_path.is_none() => Platform::macOS,
+            None => Platform::determine(&db_path)?,
+        };
+
+        // Prevent cleartext_password from being set if the source is not an iOS backup
+        if cleartext_password.is_some() && !matches!(platform, Platform::iOS) {
+            return Err(RuntimeError::InvalidOptions(format!(
+                "--{OPTION_CLEARTEXT_PASSWORD} is enabled; it can only be used with iOS backups."
+            )));
+        }
+
+        // Validate that the custom attachment root exists, if provided
+        if let Some(path) = attachment_root {
+            let custom_attachment_path = PathBuf::from(path);
+            if !custom_attachment_path.exists() {
+                return Err(RuntimeError::InvalidOptions(format!(
+                    "Supplied --{OPTION_ATTACHMENT_ROOT} `{path}` does not exist!"
+                )));
+            }
+        }
+
+        // Warn the user that custom attachment roots have no effect on iOS backups
+        if attachment_root.is_some() && platform == Platform::iOS {
+            eprintln!(
+                "Option --{OPTION_ATTACHMENT_ROOT} is enabled, but the platform is {}, so the root will have no effect!",
+                Platform::iOS
+            );
+        }
+
+        // Validate that the custom contacts database path exists, if provided
+        if let Some(path) = contacts_path {
+            let custom_contacts_path = PathBuf::from(path);
+            if !custom_contacts_path.exists() {
+                return Err(RuntimeError::InvalidOptions(format!(
+                    "Supplied --{OPTION_CUSTOM_CONTACTS_DB_PATH} `{path}` does not exist!"
+                )));
+            }
+        }
+
+        // Determine the attachment manager mode
+        let attachment_manager_mode = match attachment_manager_type {
+            Some(manager) => {
+                AttachmentManagerMode::from_cli(manager).ok_or(RuntimeError::InvalidOptions(format!(
+                    "{manager} is not a valid attachment manager mode! Must be one of <{SUPPORTED_ATTACHMENT_MANAGER_MODES}>"
+                )))?
+            }
+            None => AttachmentManagerMode::default(),
+        };
+        if thread_names && attachment_manager_mode != AttachmentManagerMode::Disabled {
+            return Err(RuntimeError::InvalidOptions(
+                "--thread-names exports text only; --copy-method must be disabled".into(),
+            ));
+        }
+
+        // Validate the provided export path
+        let export_path = if thread_names {
+            let path = user_export_path.map_or_else(default_export_path, PathBuf::from);
+            validate_thread_export_path(&path, &db_path, platform == Platform::iOS)?;
+            path
+        } else {
+            validate_path(user_export_path, export_type.as_ref())?
+        };
+
+        Ok(Options {
+            db_path,
+            attachment_root: attachment_root.cloned(),
+            attachment_manager: if thread_names {
+                // Text-only runs do not need converter discovery or its warnings.
+                AttachmentManager::default()
+            } else {
+                AttachmentManager::from(attachment_manager_mode)
+            },
+            diagnostic,
+            export_type,
+            export_path,
+            query_context,
+            timezone,
+            no_lazy,
+            custom_name: custom_name.cloned(),
+            use_caller_id,
+            platform,
+            ignore_disk_space,
+            conversation_filter: conversation_filter.cloned(),
+            cleartext_password: cleartext_password.cloned(),
+            contacts_path: contacts_path.cloned().map(PathBuf::from),
+            show_progress,
+            use_message_times,
+            thread_names,
+        })
+    }
+
+    /// Return the database path for the selected platform.
+    pub fn get_db_path(&self) -> PathBuf {
+        match self.platform {
+            Platform::iOS => self.db_path.join(DEFAULT_PATH_IOS),
+            Platform::macOS => self.db_path.clone(),
+        }
+    }
+}
+
+/// Return the default export directory: `imessage_export` under the home directory.
+///
+/// Falls back to `imessage_export` under the current directory when the home directory is unknown:
+/// `home_dir()` yields `None` only when neither `HOME`/`USERPROFILE` nor the OS user record names one.
+fn default_export_path() -> PathBuf {
+    home_dir().unwrap_or_default().join(DEFAULT_OUTPUT_DIR)
+}
+
+/// Resolve existing junctions/symlinks even when the final destination is new.
+fn effective_path(path: &Path) -> Result<PathBuf, RuntimeError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            _ => clean.push(component.as_os_str()),
+        }
+    }
+    let mut existing = clean.as_path();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            missing.push(name.to_owned());
+        }
+        existing = existing.parent().ok_or_else(|| {
+            RuntimeError::InvalidOptions("Cannot resolve the output directory".into())
+        })?;
+    }
+    let mut resolved = existing.canonicalize()?;
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
+}
+
+/// Require a fresh destination outside the source. The launcher may have already
+/// placed its partial marker there before the process or password prompt starts.
+pub(crate) fn validate_thread_export_path(
+    output: &Path,
+    source: &Path,
+    is_ios: bool,
+) -> Result<(), RuntimeError> {
+    if is_ios {
+        let source = effective_path(source)?;
+        let output = effective_path(output)?;
+        // Component-aware containment is case-insensitive for Windows paths.
+        let source_key = source.to_string_lossy().replace('\\', "/").to_lowercase();
+        let output_key = output.to_string_lossy().replace('\\', "/").to_lowercase();
+        if output_key == source_key
+            || output_key.starts_with(&(source_key.trim_end_matches('/').to_owned() + "/"))
+        {
+            return Err(RuntimeError::InvalidOptions("The output folder must be outside the selected backup so the backup remains read-only".into()));
+        }
+    }
+    if output.exists() {
+        for entry in output.read_dir()? {
+            let entry = entry?;
+            if entry.file_name() != "_PARTIAL.txt" || !entry.file_type()?.is_file() {
+                return Err(RuntimeError::InvalidOptions("--thread-names requires a fresh empty output folder. Choose a new folder for every run.".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve and validate the export directory.
+///
+/// When an export type is selected, the directory must not already contain
+/// files with that extension.
+fn validate_path(
+    export_path: Option<&String>,
+    export_type: Option<&ExportType>,
+) -> Result<PathBuf, RuntimeError> {
+    // Build a path from the user-provided data or the default location
+    let resolved_path = export_path.map_or_else(default_export_path, PathBuf::from);
+
+    // If there is an export type selected, ensure we do not overwrite files of the same type
+    if let Some(export_type) = export_type
+        && resolved_path.exists()
+    {
+        // Get the word to use if there is a problem with the specified path
+        let path_word = match export_path {
+            Some(_) => "Specified",
+            None => "Default",
+        };
+
+        // Ensure the directory exists and does not contain files of the same export type
+        match resolved_path.read_dir() {
+            Ok(files) => {
+                let export_type_extension = export_type.to_string();
+                for file in files.flatten() {
+                    if file
+                        .path()
+                        .extension()
+                        .is_some_and(|s| s.to_str().unwrap_or("") == export_type_extension)
+                    {
+                        return Err(RuntimeError::InvalidOptions(format!(
+                            "{path_word} export path {} contains existing \"{export_type}\" export data!",
+                            resolved_path.display()
+                        )));
+                    }
+                }
+            }
+            Err(why) => {
+                return Err(RuntimeError::InvalidOptions(format!(
+                    "{path_word} export path {} is not a valid directory: {why}",
+                    resolved_path.display()
+                )));
+            }
+        }
+    }
+
+    Ok(resolved_path)
+}
+
+// MARK: CLI
+/// Build the command line argument parser
+fn get_command() -> Command {
+    Command::new("iMessage Exporter")
+        .version(crate_version!())
+        .about(ABOUT)
+        .arg_required_else_help(true)
+        .arg(
+            Arg::new(OPTION_DIAGNOSTIC)
+            .short('d')
+            .long(OPTION_DIAGNOSTIC)
+            .help("Print diagnostic information and exit\n")
+            .action(ArgAction::SetTrue)
+            .display_order(0),
+        )
+        .arg(
+            Arg::new(OPTION_EXPORT_TYPE)
+            .short('f')
+            .long(OPTION_EXPORT_TYPE)
+            .help("Specify a single file format to export messages into\n")
+            .display_order(1)
+            .value_name(SUPPORTED_FILE_TYPES),
+        )
+        .arg(
+            Arg::new(OPTION_ATTACHMENT_MANAGER)
+            .short('c')
+            .long(OPTION_ATTACHMENT_MANAGER)
+            .help(format!("Specify an optional method to use when copying message attachments\n`clone` will copy all files without converting anything\n`basic` will copy all files and convert HEIC images to JPEG\n`full` will copy all files and convert HEIC files to JPEG, CAF to MP4, and MOV to MP4\nIf omitted, the default is `{}`\nImageMagick is required to convert images on non-macOS platforms\nffmpeg is required to convert audio on non-macOS platforms and video on all platforms\n", AttachmentManagerMode::default()))
+            .display_order(2)
+            .value_name(SUPPORTED_ATTACHMENT_MANAGER_MODES),
+        )
+        .arg(
+            Arg::new(OPTION_DB_PATH)
+                .short('p')
+                .long(OPTION_DB_PATH)
+                .help(format!("Specify an optional custom path for the iMessage database location\nFor macOS, specify a path to a `chat.db` file\nFor iOS, specify a path to the root of a device backup directory\nIf the iOS backup is encrypted, --{OPTION_CLEARTEXT_PASSWORD} can be passed or you will be prompted for the password\nIf omitted, the default directory is {}\n", default_db_path().map_or_else(|| format!("~/{DEFAULT_PATH_MACOS}"), |path| path.display().to_string())))
+                .display_order(3)
+                .value_name("path/to/source"),
+        )
+        .arg(
+            Arg::new(OPTION_ATTACHMENT_ROOT)
+                .short('r')
+                .long(OPTION_ATTACHMENT_ROOT)
+                .help(format!("Specify an optional custom path to look for attachment data in\nOnly use this if attachments are stored separately from the database's default location\nThe provided path should be absolute\nThis option affects both the `Attachments` and `StickerCache` directories\nAlso works with jailbroken iOS sms.db databases (use `--platform macOS`)\nHas no effect on iOS backups\nThe default location is {}\n", expand_home(DEFAULT_MESSAGES_ROOT)))
+                .display_order(4)
+                .value_name("path/to/messages/root"),
+        )
+        .arg(
+            Arg::new(OPTION_PLATFORM)
+            .short('a')
+            .long(OPTION_PLATFORM)
+            .help("Specify the platform the database was created on\nIf omitted, the platform type is determined automatically\n")
+            .display_order(5)
+            .value_name(SUPPORTED_PLATFORMS),
+        )
+        .arg(
+            Arg::new(OPTION_EXPORT_PATH)
+                .short('o')
+                .long(OPTION_EXPORT_PATH)
+                .help(format!("Specify an optional custom directory for outputting exported data\nIf omitted, the default directory is {}\n", default_export_path().display()))
+                .display_order(6)
+                .value_name("path/to/save/files"),
+        )
+        .arg(
+            Arg::new(OPTION_START_DATE)
+                .short('s')
+                .long(OPTION_START_DATE)
+                .help("The start date filter\nOnly messages sent on or after this date will be included\n")
+                .display_order(7)
+                .value_name("YYYY-MM-DD"),
+        )
+        .arg(
+            Arg::new(OPTION_END_DATE)
+                .short('e')
+                .long(OPTION_END_DATE)
+                .help("The end date filter\nOnly messages sent before this date will be included\n")
+                .display_order(8)
+                .value_name("YYYY-MM-DD"),
+        )
+        .arg(
+            Arg::new(OPTION_DISABLE_LAZY_LOADING)
+                .short('l')
+                .long(OPTION_DISABLE_LAZY_LOADING)
+                .help("Do not include `loading=\"lazy\"` in HTML export `img` tags\nThis will make pages load slower but PDF generation work\n")
+                .action(ArgAction::SetTrue)
+                .display_order(9),
+        )
+        .arg(
+            Arg::new(OPTION_CUSTOM_NAME)
+                .short('m')
+                .long(OPTION_CUSTOM_NAME)
+                .help(format!("Specify an optional custom name for the database owner's messages in exports\nConflicts with --{OPTION_USE_CALLER_ID}\n"))
+                .display_order(10)
+        )
+        .arg(
+            Arg::new(OPTION_USE_CALLER_ID)
+                .short('i')
+                .long(OPTION_USE_CALLER_ID)
+                .help(format!("Use the database owner's caller ID in exports instead of \"Me\"\nConflicts with --{OPTION_CUSTOM_NAME}\n"))
+                .action(ArgAction::SetTrue)
+                .display_order(11)
+        )
+        .arg(
+            Arg::new(OPTION_BYPASS_FREE_SPACE_CHECK)
+                .short('b')
+                .long(OPTION_BYPASS_FREE_SPACE_CHECK)
+                .help("Bypass the disk space check when exporting data\nBy default, exports will not run if there is not enough free disk space\n")
+                .action(ArgAction::SetTrue)
+                .display_order(12)
+        )
+        .arg(
+            Arg::new(OPTION_CONVERSATION_FILTER)
+                .short('t')
+                .long(OPTION_CONVERSATION_FILTER)
+                .help("Filter exported conversations by contact names, numbers, or emails\nTo provide multiple filter criteria, use a comma-separated string\nAll conversations with the specified participants are exported, including group conversations\nExample: `-t steve@apple.com,5558675309`\n")
+                .display_order(13)
+                .value_name("filter"),
+        )
+        .arg(
+            Arg::new(OPTION_CLEARTEXT_PASSWORD)
+                .short('x')
+                .long(OPTION_CLEARTEXT_PASSWORD)
+                .help("Optional password for encrypted iOS backups\nThis is only used when the source is an encrypted iOS backup directory\nIf omitted on an encrypted backup, you will be prompted for the password (recommended)\nA password provided with this option is visible on screen, in the process table, and in your shell history\n")
+                .display_order(14)
+                .value_name("password"),
+        )
+        .arg(
+            Arg::new(OPTION_CUSTOM_CONTACTS_DB_PATH)
+                .short('n')
+                .long(OPTION_CUSTOM_CONTACTS_DB_PATH)
+                .help("Optional custom path for a macOS or iOS contacts database file\nThis should be resolved automatically, but can be manually provided\nHandles from the messages table will be mapped to names in the provided database\nGenerally, one of `AddressBook-v22.abcddb` or `AddressBook.sqlitedb`\nFor an iOS backup, pass this option to use a custom Contacts database instead of the copy in the backup\n")
+                .display_order(15)
+                .value_name("path"),
+        )
+        .arg(
+            Arg::new(OPTION_NO_PROGRESS)
+                .long(OPTION_NO_PROGRESS)
+                .help("Disable the on-screen progress bar regardless of context\nBy default, the progress bar is shown only when stderr is a terminal,\nso headless invocations (CI, output redirected to a logfile) stay clean automatically.\nUse this flag to suppress the bar even in an interactive terminal.\n")
+                .action(ArgAction::SetTrue)
+                .display_order(16),
+        )
+        .arg(
+            Arg::new(OPTION_USE_MESSAGE_TIMES)
+                .long(OPTION_USE_MESSAGE_TIMES)
+                .help("Stamp transcripts with the earliest and latest message dates in this export\nAlso set each new attachment file's creation time to its message date\nCreation time is set only on macOS and Windows\n")
+                .action(ArgAction::SetTrue)
+                .display_order(17),
+        )
+        .arg(
+            Arg::new(OPTION_THREAD_NAMES)
+                .long(OPTION_THREAD_NAMES)
+                .help("TXT only: name transcripts by contact and actual address, preserve source threads, include participant headers, and report export results\nRequires an empty output directory; uses the local password prompt for encrypted backups\n")
+                .action(ArgAction::SetTrue)
+                .display_order(18),
+        )
+}
+
+#[cfg(test)]
+impl Options {
+    pub fn fake_options(export_type: ExportType) -> Options {
+        use imessage_database::chrono::FixedOffset;
+
+        use crate::app::test_dir::unique_test_dir;
+
+        Options {
+            db_path: std::env::current_dir()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("imessage-database/test_data/db/test.db"),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::default(),
+            diagnostic: false,
+            export_type: Some(export_type),
+            export_path: unique_test_dir("fake-options"),
+            query_context: QueryContext::default(),
+            // Use fixed -07:00 to match Pacific daylight time for fixture stamps
+            // without depending on the host zone or daylight-saving rules.
+            timezone: Zone::Fixed(FixedOffset::west_opt(7 * 3600).unwrap()),
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::macOS,
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            // The harness leaves stderr as a TTY, so a true default draws `\r`
+            // bars over test output.
+            show_progress: false,
+            use_message_times: false,
+            thread_names: false,
+        }
+    }
+}
+
+/// Parse arguments from the command line
+pub fn from_command_line() -> ArgMatches {
+    get_command().get_matches()
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use imessage_database::util::{
+        dirs::default_db_path, platform::Platform, query_context::QueryContext,
+    };
+
+    use crate::app::{
+        compatibility::attachment_manager::{AttachmentManager, AttachmentManagerMode},
+        export_type::ExportType,
+        options::{Options, get_command, validate_path},
+        test_dir::unique_test_dir,
+        zone::Zone,
+    };
+
+    #[test]
+    fn can_build_option_diagnostic_flag() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: true,
+            export_type: None,
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_export_type() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d", "-f", "txt"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_export_path() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d", "-o", "~/test"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_attachment_manager() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d", "-c", "basic"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_start_date() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d", "-s", "2020-01-01"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_end() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d", "-e", "2020-01-01"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_caller_id() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-d", "-i"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_export_html() {
+        let dir = unique_test_dir("build-option-export-html");
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "html", "-o", &dir_str]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Html),
+            export_path: validate_path(Some(&dir_str), None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_build_option_export_txt_no_lazy() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "txt", "-l"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: true,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn cant_build_option_attachment_manager_no_export_type() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-c", "clone"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_export_path_no_export_type() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-o", "~/test"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_start_date_path_no_export_type() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-s", "2020-01-01"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_end_date_path_no_export_type() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-e", "2020-01-01"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_invalid_date() {
+        let command = get_command();
+        let args =
+            command.get_matches_from(["imessage-exporter", "-f", "html", "-e", "2020-32-32"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_invalid_platform() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-a", "iPad", "-f", "txt"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_ios_platform_with_file_path() {
+        let dir = crate::app::test_dir::unique_test_dir("ios-file-path");
+        let file = dir.join("chat.db");
+        std::fs::File::create(&file).unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let command = get_command();
+        let args =
+            command.get_matches_from(["imessage-exporter", "-a", "ios", "-f", "txt", "-p", &path]);
+
+        let error = Options::from_args(&args).unwrap_err().to_string();
+
+        assert!(
+            error.contains("is a file, not a backup directory"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cant_build_option_ios_platform_with_directory_lacking_messages_database() {
+        let dir = crate::app::test_dir::unique_test_dir("ios-empty-dir");
+        let path = dir.to_string_lossy().into_owned();
+        let command = get_command();
+        let args =
+            command.get_matches_from(["imessage-exporter", "-a", "ios", "-f", "txt", "-p", &path]);
+
+        let error = Options::from_args(&args).unwrap_err().to_string();
+
+        assert!(error.contains("contains no Messages database"), "{error}");
+        assert!(!error.contains("not a database file"), "{error}");
+    }
+
+    #[test]
+    fn can_build_option_valid_platform() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-a", "ios", "-f", "txt"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::iOS,
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_build_option_ios_password() {
+        let command = get_command();
+        let args = command.get_matches_from([
+            "imessage-exporter",
+            "-a",
+            "ios",
+            "-f",
+            "txt",
+            "-x",
+            "password",
+        ]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::iOS,
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: Some("password".to_string()),
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn cant_build_option_macos_password() {
+        let command = get_command();
+        let args = command.get_matches_from([
+            "imessage-exporter",
+            "-a",
+            "macos",
+            "-f",
+            "txt",
+            "-x",
+            "password",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_invalid_export_type() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "pdf"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_custom_name() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "txt", "-m", "Name"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: Some("Name".to_string()),
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_build_option_caller_id() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "txt", "-i"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: true,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_build_option_contact_filter() {
+        let command = get_command();
+        let args =
+            command.get_matches_from(["imessage-exporter", "-t", "steve@apple.com", "-f", "txt"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: Some(String::from("steve@apple.com")),
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_build_option_full() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "txt", "-c", "full"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Full),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn can_build_option_clone() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "txt", "-c", "clone"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Clone),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: false,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn cant_build_option_custom_name_and_caller_id() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-f", "txt", "-m", "Name", "-i"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_caller_id_no_export() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-i"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_custom_name_no_export() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-m", "Name"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_contact_filter_no_export() {
+        let command = get_command();
+        let args = command.get_matches_from(["imessage-exporter", "-t", "steve@apple.com"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_no_lazy_without_format() {
+        let args = get_command().get_matches_from(["imessage-exporter", "-l"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_no_lazy_with_diagnostics() {
+        let args = get_command().get_matches_from(["imessage-exporter", "-d", "-l"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_ignore_disk_space_flag() {
+        let args = get_command().get_matches_from(["imessage-exporter", "-f", "txt", "-b"]);
+
+        // Build the Options
+        let actual = Options::from_args(&args).unwrap();
+
+        // Expected data
+        let expected = Options {
+            db_path: default_db_path().unwrap(),
+            attachment_root: None,
+            attachment_manager: AttachmentManager::from(AttachmentManagerMode::Disabled),
+            diagnostic: false,
+            export_type: Some(ExportType::Txt),
+            export_path: validate_path(None, None).unwrap(),
+            query_context: QueryContext::default(),
+            timezone: Zone::Local,
+            no_lazy: false,
+            custom_name: None,
+            use_caller_id: false,
+            platform: Platform::default(),
+            ignore_disk_space: true,
+            conversation_filter: None,
+            cleartext_password: None,
+            contacts_path: None,
+            show_progress: true,
+            use_message_times: false,
+            thread_names: false,
+        };
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn cant_build_option_invalid_attachment_root() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "-f",
+            "txt",
+            "-r",
+            "/does/not/exist",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_invalid_contacts_path() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "-f",
+            "txt",
+            "-n",
+            "/does/not/exist",
+        ]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_db_path_only() {
+        let args = get_command().get_matches_from(["imessage-exporter", "-p", "/does/not/exist"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_no_progress() {
+        let args =
+            get_command().get_matches_from(["imessage-exporter", "-f", "txt", "--no-progress"]);
+        let actual = Options::from_args(&args).unwrap();
+        assert!(!actual.show_progress);
+    }
+
+    #[test]
+    fn cant_build_option_no_progress_no_export_type() {
+        let args = get_command().get_matches_from(["imessage-exporter", "--no-progress"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_no_progress() {
+        let args = get_command().get_matches_from(["imessage-exporter", "-d", "--no-progress"]);
+        assert!(Options::from_args(&args).is_err());
+    }
+
+    #[test]
+    fn can_build_option_use_message_times() {
+        let args = get_command().get_matches_from([
+            "imessage-exporter",
+            "-f",
+            "txt",
+            "--use-message-times",
+        ]);
+        let actual = Options::from_args(&args).unwrap();
+        assert!(actual.use_message_times);
+    }
+
+    #[test]
+    fn cant_build_option_use_message_times_no_export_type() {
+        let args = get_command().get_matches_from(["imessage-exporter", "--use-message-times"]);
+        let error = Options::from_args(&args).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid options!\nOption --use-message-times is enabled, which requires --format"
+        );
+    }
+
+    #[test]
+    fn cant_build_option_diagnostic_flag_with_use_message_times() {
+        let args =
+            get_command().get_matches_from(["imessage-exporter", "-d", "--use-message-times"]);
+        // `--use-message-times` requires `--format`, which diagnostics forbids.
+        assert!(Options::from_args(&args).is_err());
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use std::fs;
+
+    use crate::app::{
+        export_type::ExportType,
+        options::{default_export_path, validate_path},
+        test_dir::unique_test_dir,
+    };
+
+    #[test]
+    fn can_validate_empty() {
+        let dir = unique_test_dir("validate-empty");
+        let dir_str = dir.to_string_lossy().into_owned();
+        let export_path = Some(&dir_str);
+        let export_type = Some(ExportType::Txt);
+
+        let result = validate_path(export_path, export_type.as_ref());
+
+        assert_eq!(result.unwrap(), dir);
+    }
+
+    #[test]
+    fn can_validate_different_type() {
+        let dir = unique_test_dir("validate-different-type");
+        fs::File::create(dir.join("fake.html")).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let export_path = Some(&dir_str);
+        let export_type = Some(ExportType::Txt);
+
+        let result = validate_path(export_path, export_type.as_ref());
+
+        assert_eq!(result.unwrap(), dir);
+    }
+
+    #[test]
+    fn cant_validate_same_type() {
+        let dir = unique_test_dir("validate-same-type");
+        fs::File::create(dir.join("fake.txt")).unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let export_path = Some(&dir_str);
+        let export_type = Some(ExportType::Txt);
+
+        let error = validate_path(export_path, export_type.as_ref()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Invalid options!\nSpecified export path {} contains existing \"txt\" export data!",
+                dir.display()
+            )
+        );
+    }
+
+    #[test]
+    fn can_validate_none() {
+        let export_path = None;
+        let export_type = None;
+
+        let result = validate_path(export_path, export_type);
+
+        assert_eq!(result.unwrap(), default_export_path());
+    }
+}
+
+#[cfg(test)]
+mod thread_option_tests {
+    use super::*;
+    use crate::app::test_dir::unique_test_dir;
+
+    #[test]
+    fn thread_names_is_opt_in_and_requires_txt() {
+        let output = unique_test_dir("thread-options");
+        let output = output.to_str().unwrap();
+        let valid = get_command().get_matches_from([
+            "imessage-exporter",
+            "-f",
+            "txt",
+            "-o",
+            output,
+            "--thread-names",
+        ]);
+        let options = Options::from_args(&valid).unwrap();
+        assert!(options.thread_names);
+        assert_eq!(
+            options.attachment_manager,
+            AttachmentManager::from(AttachmentManagerMode::Disabled)
+        );
+        for args in [
+            vec!["imessage-exporter", "--thread-names"],
+            vec!["imessage-exporter", "-f", "html", "--thread-names"],
+            vec![
+                "imessage-exporter",
+                "-f",
+                "txt",
+                "--thread-names",
+                "-c",
+                "basic",
+            ],
+            vec![
+                "imessage-exporter",
+                "-f",
+                "txt",
+                "--thread-names",
+                "-x",
+                "never-store-this",
+            ],
+        ] {
+            let args = get_command().get_matches_from(args);
+            assert!(Options::from_args(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn thread_destination_requires_fresh_output_outside_backup() {
+        let source = unique_test_dir("source-backup");
+        let output = unique_test_dir("thread-output");
+        assert!(validate_thread_export_path(&source, &source, true).is_err());
+        assert!(validate_thread_export_path(&source.join("nested/new"), &source, true).is_err());
+        assert!(validate_thread_export_path(&output, &source, true).is_ok());
+        std::fs::write(output.join("_PARTIAL.txt"), "Incomplete export").unwrap();
+        assert!(validate_thread_export_path(&output, &source, true).is_ok());
+        std::fs::write(output.join("previous.TXT"), "Do not overwrite").unwrap();
+        assert!(validate_thread_export_path(&output, &source, true).is_err());
+    }
+}

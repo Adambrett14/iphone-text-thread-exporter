@@ -1,0 +1,11 @@
+# Development environment
+/.vscode
+
+# Generated files
+/target
+/output
+/.build-tools
+/dist
+
+# OS Files
+.DS_Store
